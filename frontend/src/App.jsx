@@ -9,6 +9,7 @@ const ZIP_STORAGE_KEY = "freshcart-zip";
 const STORE_STORAGE_KEY = "freshcart-store-id";
 const CARTS_STORAGE_KEY = "freshcart-carts";
 const CART_CATALOG_STORAGE_KEY = "freshcart-cart-catalog";
+const DELIVERY_SLOTS_STORAGE_KEY = "freshcart-delivery-slots";
 const CHECKOUT_STORE_KEY = "freshcart-checkout-store";
 const DEFAULT_ZIP = "10002";
 const ZIP_OPTIONS = [
@@ -142,6 +143,19 @@ function pruneCartCatalog(carts, catalog) {
   return next;
 }
 
+function pruneSelectedSlots(carts, selectedSlots) {
+  const next = {};
+  let changed = false;
+  for (const [storeId, slot] of Object.entries(selectedSlots || {})) {
+    if (slot && countItems(carts[storeId]) > 0) {
+      next[storeId] = slot;
+    } else {
+      changed = true;
+    }
+  }
+  return changed ? next : selectedSlots;
+}
+
 export default function App() {
   const [activePage, setActivePage] = useState("stores");
   const [selectedZip, setSelectedZip] = useState(DEFAULT_ZIP);
@@ -159,6 +173,12 @@ export default function App() {
   const [cartCatalog, setCartCatalog] = useState(() =>
     readJsonStorage(CART_CATALOG_STORAGE_KEY, {})
   );
+  const [selectedSlotsByStore, setSelectedSlotsByStore] = useState(() =>
+    readJsonStorage(DELIVERY_SLOTS_STORAGE_KEY, {})
+  );
+  const [deliverySlotsByKey, setDeliverySlotsByKey] = useState({});
+  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotsError, setSlotsError] = useState("");
   const [cartPanel, setCartPanel] = useState(null);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [dealsLoading, setDealsLoading] = useState(false);
@@ -173,6 +193,7 @@ export default function App() {
   const [profileAvatar, setProfileAvatar] = useState(CARTOON_AVATARS[0]);
   const storesRequestIdRef = useRef(0);
   const productsRequestIdRef = useRef(0);
+  const slotsRequestIdRef = useRef(0);
   const selectedZipRef = useRef(selectedZip);
   const storesZipRef = useRef("");
   const pendingContinueRef = useRef(null);
@@ -184,11 +205,19 @@ export default function App() {
 
   useEffect(() => {
     setCartCatalog((catalog) => pruneCartCatalog(carts, catalog));
+    setSelectedSlotsByStore((prev) => pruneSelectedSlots(carts, prev));
   }, [carts]);
 
   useEffect(() => {
     window.localStorage.setItem(CART_CATALOG_STORAGE_KEY, JSON.stringify(cartCatalog));
   }, [cartCatalog]);
+
+  useEffect(() => {
+    window.localStorage.setItem(
+      DELIVERY_SLOTS_STORAGE_KEY,
+      JSON.stringify(selectedSlotsByStore)
+    );
+  }, [selectedSlotsByStore]);
 
   useEffect(() => {
     function parseStoredObject(raw) {
@@ -245,6 +274,14 @@ export default function App() {
         // Merge so a slimmer remote catalog can't wipe line metadata before carts sync.
         const remote = parseStoredObject(event.newValue);
         setCartCatalog((prev) => ({ ...prev, ...remote }));
+        return;
+      }
+      if (event.key === DELIVERY_SLOTS_STORAGE_KEY) {
+        const remoteZip = window.localStorage.getItem(ZIP_STORAGE_KEY) || DEFAULT_ZIP;
+        if (remoteZip !== selectedZipRef.current) {
+          return;
+        }
+        setSelectedSlotsByStore(parseStoredObject(event.newValue));
       }
     }
     window.addEventListener("storage", onStorage);
@@ -334,6 +371,54 @@ export default function App() {
     }
   }
 
+  async function loadDeliverySlots(storeId = selectedStore?.id, zip = selectedZip) {
+    if (!storeId) {
+      setSlotsError("");
+      return;
+    }
+    const cacheKey = `${storeId}:${zip}`;
+    const requestId = ++slotsRequestIdRef.current;
+    setSlotsLoading(true);
+    setSlotsError("");
+    try {
+      const params = new URLSearchParams();
+      if (zip) {
+        params.set("zip", zip);
+      }
+      const response = await fetch(
+        `${API_BASE}/api/stores/${encodeURIComponent(storeId)}/slots?${params.toString()}`
+      );
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || "Unable to fetch delivery slots.");
+      }
+      const data = await response.json();
+      if (requestId !== slotsRequestIdRef.current) {
+        return;
+      }
+      const incoming = data.slots || [];
+      setDeliverySlotsByKey((prev) => ({ ...prev, [cacheKey]: incoming }));
+      setSelectedSlotsByStore((prev) => {
+        const current = prev[storeId];
+        if (!current || incoming.some((slot) => slot.label === current)) {
+          return prev;
+        }
+        const next = { ...prev };
+        delete next[storeId];
+        return next;
+      });
+    } catch (err) {
+      if (requestId !== slotsRequestIdRef.current) {
+        return;
+      }
+      setSlotsError(err.message || "Unable to load delivery slots.");
+    } finally {
+      if (requestId === slotsRequestIdRef.current) {
+        setSlotsLoading(false);
+      }
+    }
+  }
+
   useEffect(() => {
     const storedZip = window.localStorage.getItem(ZIP_STORAGE_KEY) || DEFAULT_ZIP;
     const storedStoreId = window.localStorage.getItem(STORE_STORAGE_KEY);
@@ -366,6 +451,15 @@ export default function App() {
     // Intentionally only re-fetch when store or page changes; search uses explicit calls.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedStore?.id, activePage]);
+
+  useEffect(() => {
+    if (selectedStore?.id) {
+      loadDeliverySlots(selectedStore.id, selectedZip);
+    } else {
+      setSlotsError("");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedStore?.id, selectedZip]);
 
   useEffect(() => {
     const pending = pendingContinueRef.current;
@@ -433,6 +527,10 @@ export default function App() {
 
   const activeStoreId = selectedStore?.id || "";
   const activeCart = carts[activeStoreId] || {};
+  const selectedSlot = selectedSlotsByStore[activeStoreId] || "";
+  const activeSlotsKey = activeStoreId ? `${activeStoreId}:${selectedZip}` : "";
+  const deliverySlots = deliverySlotsByKey[activeSlotsKey] || [];
+  const activeSlotsLoading = slotsLoading && deliverySlots.length === 0;
 
   const cartItems = useMemo(
     () => buildCartItems(activeCart, cartCatalog, productCatalog),
@@ -635,8 +733,18 @@ export default function App() {
     return data;
   }
 
+  function selectDeliverySlot(slotLabel) {
+    if (!activeStoreId || !slotLabel) {
+      return;
+    }
+    setSelectedSlotsByStore((prev) => ({
+      ...prev,
+      [activeStoreId]: slotLabel
+    }));
+  }
+
   async function startCheckout() {
-    if (cartItems.length === 0 || !activeStoreId) {
+    if (cartItems.length === 0 || !activeStoreId || !selectedSlot) {
       return;
     }
 
@@ -660,7 +768,8 @@ export default function App() {
             image_url: item.image_url
           })),
           store_id: activeStoreId,
-          store_name: selectedStore?.name || activeStoreId
+          store_name: selectedStore?.name || activeStoreId,
+          delivery_slot: selectedSlot
         })
       });
       const data = await response.json();
@@ -709,9 +818,12 @@ export default function App() {
         try {
           const session = await verifyCheckout(sessionId);
           if (session.payment_status === "paid") {
+            const deliverySlot = (session.delivery_slot || "").trim();
             setCheckoutState({
               type: "success",
-              message: "Payment confirmed. Your grocery order is placed."
+              message: deliverySlot
+                ? `Payment confirmed. Your grocery order is placed. Delivery window: ${deliverySlot}.`
+                : "Payment confirmed. Your grocery order is placed."
             });
             const checkedOutStoreId =
               session.store_id || window.sessionStorage.getItem(CHECKOUT_STORE_KEY) || "";
@@ -1189,10 +1301,15 @@ export default function App() {
           items={cartItems}
           subtotal={cartTotal}
           otherCarts={otherOpenCarts}
+          deliverySlots={deliverySlots}
+          slotsLoading={activeSlotsLoading}
+          slotsError={slotsError}
+          selectedSlot={selectedSlot}
           checkoutLoading={checkoutLoading}
           onClose={closeCartPanel}
           onIncrease={addToCart}
           onDecrease={(productId) => decreaseItem(productId, selectedStore.id)}
+          onSelectSlot={selectDeliverySlot}
           onCheckout={startCheckout}
           onSwitchCart={switchDrawerCart}
         />

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
-from typing import Dict, List, Optional
+import re
+from typing import Dict, List, Optional, Set
 
 
 DEFAULT_ZIP = "10002"
@@ -462,3 +463,118 @@ def get_store(store_id: str) -> Optional[Store]:
 
 def get_products_for_store(store_id: str, limit: int = 60) -> List[dict]:
     return [p for p in STORE_PRODUCTS if p["store_id"] == store_id][:limit]
+
+
+_ETA_PATTERN = re.compile(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)", re.IGNORECASE)
+
+
+def _parse_eta_minutes(eta_label: str) -> int:
+    match = _ETA_PATTERN.search(eta_label or "")
+    if not match:
+        return 19 * 60
+    hour = int(match.group(1))
+    minute = int(match.group(2) or "0")
+    meridiem = match.group(3).lower()
+    if meridiem == "pm" and hour != 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+    return hour * 60 + minute
+
+
+def _format_clock(total_minutes: int, include_meridiem: bool = True) -> str:
+    hour_24 = (total_minutes // 60) % 24
+    minute = total_minutes % 60
+    meridiem = "am" if hour_24 < 12 else "pm"
+    hour_12 = hour_24 % 12 or 12
+    clock = f"{hour_12}:{minute:02d}" if minute else f"{hour_12}"
+    return f"{clock}{meridiem}" if include_meridiem else clock
+
+
+def _make_slot(day: str, start_minutes: int, end_minutes: int) -> dict:
+    start_period = "am" if ((start_minutes // 60) % 24) < 12 else "pm"
+    end_period = "am" if ((end_minutes // 60) % 24) < 12 else "pm"
+    start_text = _format_clock(start_minutes, include_meridiem=start_period != end_period)
+    end_text = _format_clock(end_minutes, include_meridiem=True)
+    slot_id = (
+        f"{day.lower()}-"
+        f"{start_minutes // 60:02d}{start_minutes % 60:02d}-"
+        f"{end_minutes // 60:02d}{end_minutes % 60:02d}"
+    )
+    return {
+        "id": slot_id,
+        "label": f"{day} {start_text}\u2013{end_text}",
+    }
+
+
+def _generate_slots(eta_label: str, distance_mi: float) -> List[dict]:
+    eta_minutes = _parse_eta_minutes(eta_label)
+    slots: List[dict] = []
+
+    if distance_mi <= 1.0:
+        first_end = ((eta_minutes + 59) // 60) * 60
+        first_start = max(8 * 60, first_end - 60)
+        slots.append(_make_slot("Today", first_start, first_end))
+        if first_end + 120 <= 22 * 60:
+            slots.append(_make_slot("Today", first_end, first_end + 120))
+    elif distance_mi <= 3.0:
+        remainder = eta_minutes % 60
+        if remainder == 0:
+            first_start = eta_minutes - 60
+        elif remainder == 30:
+            first_start = eta_minutes - 30
+        else:
+            first_start = ((eta_minutes - 15) // 30) * 30
+        first_start = max(8 * 60, first_start)
+        first_end = first_start + 120
+        slots.append(_make_slot("Today", first_start, first_end))
+        if first_end + 120 <= 22 * 60:
+            slots.append(_make_slot("Today", first_end, first_end + 120))
+    else:
+        window_length = 180 if distance_mi > 3.5 else 120
+        first_start = min((eta_minutes // 60) * 60, 20 * 60)
+        first_start = max(8 * 60, first_start)
+        slots.append(_make_slot("Today", first_start, first_start + window_length))
+
+    tomorrow_windows = (
+        [(9 * 60, 11 * 60), (12 * 60, 14 * 60), (16 * 60, 18 * 60)]
+        if distance_mi > 3.0
+        else [(9 * 60, 11 * 60), (13 * 60, 15 * 60), (16 * 60, 18 * 60)]
+    )
+    for start_min, end_min in tomorrow_windows:
+        if len(slots) >= 4:
+            break
+        slots.append(_make_slot("Tomorrow", start_min, end_min))
+
+    return slots
+
+
+def get_delivery_slots_for_store(store_id: str, zip_code: Optional[str] = None) -> Optional[dict]:
+    store = STORES.get(store_id)
+    if store is None:
+        return None
+    resolved_zip = normalize_zip(zip_code)
+    patch = ZIP_STORE_OVERRIDES.get(resolved_zip, {}).get(store_id, {})
+    eta_label = patch.get("eta_label", store.eta_label)
+    distance_mi = float(patch.get("distance_mi", store.distance_mi))
+    return {
+        "store_id": store.id,
+        "zip": resolved_zip,
+        "eta_label": eta_label,
+        "distance_mi": distance_mi,
+        "slots": _generate_slots(eta_label, distance_mi),
+    }
+
+
+def get_valid_slot_labels_for_store(store_id: str) -> Set[str]:
+    store = STORES.get(store_id)
+    if store is None:
+        return set()
+    labels: Set[str] = {
+        slot["label"] for slot in _generate_slots(store.eta_label, store.distance_mi)
+    }
+    for zip_code in SUPPORTED_ZIPS:
+        result = get_delivery_slots_for_store(store_id, zip_code)
+        if result:
+            labels.update(slot["label"] for slot in result["slots"])
+    return labels

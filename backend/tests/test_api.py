@@ -312,8 +312,37 @@ def test_session_status_returns_payment_fields(client, monkeypatch):
         "currency": "usd",
         "store_id": store_id,
         "store_name": store_name,
+        "delivery_slot": "",
     }
     retrieve.assert_called_once_with("cs_test_123456")
+
+
+def test_session_status_echoes_delivery_slot(client, monkeypatch):
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_example")
+    store_id = _store_id()
+    store_name = STORES[store_id].name
+    fake = SimpleNamespace(
+        id="cs_test_slot_123",
+        status="complete",
+        payment_status="paid",
+        customer_details=SimpleNamespace(email="buyer@example.com"),
+        amount_total=698,
+        currency="usd",
+        metadata={
+            "store_id": store_id,
+            "store_name": store_name,
+            "delivery_slot": "Tomorrow 9\u201311am",
+        },
+    )
+
+    with patch.object(main.stripe.checkout.Session, "retrieve", return_value=fake):
+        response = client.get(
+            "/api/checkout/session-status",
+            params={"session_id": "cs_test_slot_123"},
+        )
+
+    assert response.status_code == 200
+    assert response.json()["delivery_slot"] == "Tomorrow 9\u201311am"
 
 
 def test_session_status_handles_missing_customer_and_metadata(client, monkeypatch):
@@ -340,6 +369,91 @@ def test_session_status_handles_missing_customer_and_metadata(client, monkeypatc
     assert body["amount_total"] is None
     assert body["store_id"] == ""
     assert body["store_name"] == ""
+    assert body["delivery_slot"] == ""
+
+
+def test_store_slots_are_store_specific_and_include_tomorrow_morning(client):
+    slot_sets = {}
+    for store_id in STORES:
+        response = client.get(f"/api/stores/{store_id}/slots")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["store_id"] == store_id
+        assert body["zip"] == DEFAULT_ZIP
+        labels = [slot["label"] for slot in body["slots"]]
+        assert len(labels) == 4
+        assert "Tomorrow 9\u201311am" in labels
+        slot_sets[store_id] = labels
+
+    assert slot_sets["greenmart"] != slot_sets["costclub"]
+    assert slot_sets["greenmart"] != slot_sets["quickstop"]
+    assert "Today 6\u20138pm" in slot_sets["greenmart"]
+
+
+def test_store_slots_respect_zip_overrides_and_validate_store(client):
+    default_slots = client.get("/api/stores/freshfare/slots", params={"zip": "10002"}).json()
+    sf_slots = client.get("/api/stores/freshfare/slots", params={"zip": "94107"}).json()
+    assert default_slots["slots"] != sf_slots["slots"]
+    assert sf_slots["zip"] == "94107"
+
+    trimmed = client.get("/api/stores/%20greenmart%20/slots")
+    assert trimmed.status_code == 200
+    assert trimmed.json()["store_id"] == "greenmart"
+
+    unknown = client.get("/api/stores/missing-store/slots")
+    assert unknown.status_code == 404
+    assert "missing-store" in unknown.json()["detail"]
+
+
+def test_checkout_threads_delivery_slot_into_stripe_metadata(client, monkeypatch):
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_example")
+    store_id = "greenmart"
+    store_name = STORES[store_id].name
+    fake = SimpleNamespace(url="https://checkout.example.test/slot", id="cs_test_slot_999")
+    payload = {
+        "items": [_sample_item()],
+        "store_id": store_id,
+        "store_name": store_name,
+        "delivery_slot": "Tomorrow 9\u201311am",
+    }
+
+    with patch.object(main.stripe.checkout.Session, "create", return_value=fake) as create:
+        response = client.post("/api/checkout/session", json=payload)
+
+    assert response.status_code == 200
+    assert create.call_args.kwargs["metadata"] == {
+        "store_id": store_id,
+        "store_name": store_name,
+        "delivery_slot": "Tomorrow 9\u201311am",
+    }
+
+
+def test_checkout_rejects_blank_or_unknown_delivery_slot(client, monkeypatch):
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_example")
+
+    with patch.object(main.stripe.checkout.Session, "create") as create:
+        blank = client.post(
+            "/api/checkout/session",
+            json={
+                "items": [_sample_item()],
+                "store_id": "greenmart",
+                "delivery_slot": "   ",
+            },
+        )
+        unknown = client.post(
+            "/api/checkout/session",
+            json={
+                "items": [_sample_item()],
+                "store_id": "greenmart",
+                "delivery_slot": "Next Tuesday 3\u20135am",
+            },
+        )
+
+    assert blank.status_code == 400
+    assert "delivery_slot" in blank.json()["detail"]
+    assert unknown.status_code == 400
+    assert "Invalid delivery_slot" in unknown.json()["detail"]
+    create.assert_not_called()
 
 
 def test_session_status_stripe_error_is_not_found(client, monkeypatch):
