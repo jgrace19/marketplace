@@ -13,16 +13,23 @@ export default function CartDrawer({
   items,
   subtotal,
   otherCarts,
+  deliverySlots = [],
+  slotsLoading = false,
+  slotsError = "",
+  selectedSlot = "",
   checkoutLoading,
   onClose,
   onIncrease,
   onDecrease,
+  onSelectSlot,
   onCheckout,
   onSwitchCart
 }) {
   const fulfillment = supportsPickup
     ? `Delivery or pickup · ${etaLabel || "ASAP"}`
     : `Delivery · ${etaLabel || "ASAP"}`;
+  const needsSlot = items.length > 0 && !selectedSlot;
+  const checkoutDisabled = checkoutLoading || items.length === 0 || !selectedSlot;
 
   return (
     <div className="cartOverlay" role="dialog" aria-modal="true" aria-label={`${storeName} cart`}>
@@ -88,15 +95,47 @@ export default function CartDrawer({
         )}
 
         <footer className="cartDrawerFooter">
+          {items.length > 0 ? (
+            <section className="deliverySlotSection" aria-label="Delivery time slot">
+              <p className="deliverySlotLabel">Delivery window</p>
+              {slotsLoading ? (
+                <p className="deliverySlotStatus">Loading delivery windows...</p>
+              ) : slotsError ? (
+                <p className="deliverySlotError">{slotsError}</p>
+              ) : (
+                <div className="chips slotChips" role="group" aria-label="Delivery window">
+                  {deliverySlots.map((slot) => {
+                    const active = selectedSlot === slot.label;
+                    return (
+                      <button
+                        key={slot.id}
+                        type="button"
+                        className={`chip ${active ? "chipActive" : ""}`}
+                        aria-pressed={active}
+                        onClick={() => onSelectSlot(slot.label)}
+                      >
+                        {slot.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+          ) : null}
           <div className="cartTotal">Subtotal: {currency(subtotal)}</div>
           <button
             type="button"
             className="checkoutBtn"
             onClick={onCheckout}
-            disabled={checkoutLoading || items.length === 0}
+            disabled={checkoutDisabled}
           >
             {checkoutLoading ? "Starting checkout..." : `Go to checkout ${currency(subtotal)}`}
           </button>
+          {needsSlot ? (
+            <p className="checkoutHint" role="status">
+              Select a delivery window to continue to checkout.
+            </p>
+          ) : null}
         </footer>
       </aside>
     </div>

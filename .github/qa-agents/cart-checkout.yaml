@@ -5,6 +5,7 @@ description: |
   success/cancel flow, or shared product rendering used by the cart.
 paths:
   - "backend/main.py"
+  - "backend/stores.py"
   - "backend/requirements.txt"
   - "frontend/src/App.jsx"
   - "frontend/src/App.css"
@@ -23,17 +24,24 @@ focus_prompt: |
   - Product cards show inline qty controls after the first add.
   - Adding multiple distinct items to one store cart and incrementing quantities.
   - Verifying the drawer subtotal matches `sum(price * quantity)` for the items shown.
+  - Delivery time-slot picker in the cart drawer: slots are store-specific
+    (compare two stores to confirm different windows), no slot is pre-selected,
+    the Checkout button is disabled with a selection hint until a slot is picked,
+    and selecting a slot (e.g., "Tomorrow 9–11am") clears the hint and enables
+    Checkout.
   - Running a full Stripe test-mode checkout using card 4242 4242 4242 4242,
     any future date, and any 3-digit CVC. Compare the Stripe-side total to the
     in-app cart total exactly (e.g., 2 bananas at $3.49 must charge $6.98, not
     $3.49 or $6.97).
   - After redirect back to the app, the success notice MUST only show when the
-    backend session-status endpoint reports `payment_status === "paid"`. If the
-    notice appears under any other payment_status, file a bug. Only the
-    checked-out store's cart should clear; other store carts remain.
+    backend session-status endpoint reports `payment_status === "paid"`. The
+    success banner must echo the chosen delivery slot returned from
+    `GET /api/checkout/session-status`. If the notice appears under any other
+    payment_status or omits the chosen slot, file a bug. Only the checked-out
+    store's cart should clear; other store carts remain.
   - Edge cases: rapid double-click on the Checkout button (should not create
     two Stripe sessions), decrementing a cart item from 1 (item should leave
-    the cart cleanly), reloading mid-checkout (carts persist via localStorage),
-    returning with `?checkout=cancel`, and clicking Checkout while the cart is
-    empty (button must be disabled).
+    the cart cleanly), reloading mid-checkout (carts and selected slot persist
+    via localStorage), returning with `?checkout=cancel`, and clicking Checkout
+    while the cart is empty or before choosing a slot (button must be disabled).
 max_turns: 60

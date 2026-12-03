@@ -618,6 +618,48 @@ body {
   background: #fff;
 }
 
+.deliverySlotSection {
+  margin-bottom: 10px;
+}
+
+.deliverySlotLabel {
+  margin: 0 0 8px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #2b2b2b;
+}
+
+.slotChips {
+  margin-bottom: 0;
+  gap: 6px;
+}
+
+.slotChips .chip {
+  padding: 6px 11px;
+  font-size: 0.8rem;
+}
+
+.deliverySlotStatus,
+.deliverySlotError {
+  margin: 0;
+  font-size: 0.82rem;
+}
+
+.deliverySlotStatus {
+  color: #4f4f4f;
+}
+
+.deliverySlotError {
+  color: #a80000;
+}
+
+.checkoutHint {
+  margin: 8px 0 0;
+  font-size: 0.82rem;
+  color: #6b5317;
+  text-align: center;
+}
+
 .checkoutBtn {
   margin-top: 10px;
   width: 100%;
