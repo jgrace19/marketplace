@@ -12,9 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from stores import (
+    get_delivery_slots_for_store,
     get_products_for_store,
     get_store,
     get_stores_for_zip,
+    get_valid_slot_labels_for_store,
 )
 
 
@@ -97,6 +99,7 @@ class CheckoutRequest(BaseModel):
     items: List[CheckoutItem] = Field(min_length=1)
     store_id: Optional[str] = None
     store_name: Optional[str] = None
+    delivery_slot: Optional[str] = Field(default=None, max_length=120)
 
 
 def configure_stripe() -> None:
@@ -129,6 +132,16 @@ def health() -> dict:
 def list_stores(zip: str = Query(default="", min_length=0)) -> dict:
     resolved_zip, items = get_stores_for_zip(zip)
     return {"items": items, "zip": resolved_zip, "count": len(items)}
+
+
+@app.get("/api/stores/{store_id}/slots")
+def list_store_slots(
+    store_id: str,
+    zip: str = Query(default="", min_length=0),
+) -> dict:
+    resolved_store = _require_store(store_id)
+    result = get_delivery_slots_for_store(resolved_store, zip)
+    return result
 
 
 @app.get("/api/products")
@@ -164,6 +177,24 @@ def get_recommendations(store_id: str = Query(default="")) -> dict:
 
 @app.post("/api/checkout/session")
 def create_checkout_session(payload: CheckoutRequest) -> dict:
+    cleaned_slot: Optional[str] = None
+    if payload.delivery_slot is not None:
+        cleaned_slot = payload.delivery_slot.strip()
+        if not cleaned_slot:
+            raise HTTPException(
+                status_code=400,
+                detail="delivery_slot must not be empty.",
+            )
+        if payload.store_id:
+            store_key = payload.store_id.strip()
+            if get_store(store_key) is not None:
+                valid_slots = get_valid_slot_labels_for_store(store_key)
+                if cleaned_slot not in valid_slots:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid delivery_slot '{cleaned_slot}' for store '{store_key}'.",
+                    )
+
     configure_stripe()
     line_items = []
 
@@ -201,6 +232,8 @@ def create_checkout_session(payload: CheckoutRequest) -> dict:
         metadata["store_id"] = payload.store_id
     if payload.store_name:
         metadata["store_name"] = payload.store_name
+    if cleaned_slot:
+        metadata["delivery_slot"] = cleaned_slot
     if metadata:
         session_kwargs["metadata"] = metadata
 
@@ -236,4 +269,5 @@ def get_checkout_session_status(session_id: str = Query(min_length=10)) -> dict:
         "currency": session.currency,
         "store_id": metadata.get("store_id") or "",
         "store_name": metadata.get("store_name") or "",
+        "delivery_slot": metadata.get("delivery_slot") or "",
     }

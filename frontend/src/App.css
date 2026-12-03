@@ -618,6 +618,57 @@ body {
   background: #fff;
 }
 
+.slotPicker {
+  margin-bottom: 10px;
+}
+
+.slotPickerLabel {
+  display: block;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: #2b2b2b;
+  margin-bottom: 8px;
+}
+
+.slotChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.slotChip {
+  padding: 6px 12px;
+  font-size: 0.82rem;
+}
+
+.slotPickerStatus {
+  margin: 0;
+  font-size: 0.84rem;
+  color: #4f4f4f;
+}
+
+.slotPickerError {
+  margin: 0;
+  font-size: 0.84rem;
+  color: #912525;
+}
+
+.checkoutHint {
+  margin: 8px 0 0;
+  font-size: 0.83rem;
+  color: #7b5a13;
+  background: #fff4de;
+  border-radius: 8px;
+  padding: 7px 10px;
+}
+
+.selectedSlotSummary {
+  margin: 8px 0 0;
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: #176a2d;
+}
+
 .checkoutBtn {
   margin-top: 10px;
   width: 100%;
