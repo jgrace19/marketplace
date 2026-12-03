@@ -176,7 +176,7 @@ export default function App() {
   const [selectedSlotsByStore, setSelectedSlotsByStore] = useState(() =>
     readJsonStorage(DELIVERY_SLOTS_STORAGE_KEY, {})
   );
-  const [deliverySlots, setDeliverySlots] = useState([]);
+  const [deliverySlotsByKey, setDeliverySlotsByKey] = useState({});
   const [slotsLoading, setSlotsLoading] = useState(false);
   const [slotsError, setSlotsError] = useState("");
   const [cartPanel, setCartPanel] = useState(null);
@@ -373,10 +373,10 @@ export default function App() {
 
   async function loadDeliverySlots(storeId = selectedStore?.id, zip = selectedZip) {
     if (!storeId) {
-      setDeliverySlots([]);
       setSlotsError("");
       return;
     }
+    const cacheKey = `${storeId}:${zip}`;
     const requestId = ++slotsRequestIdRef.current;
     setSlotsLoading(true);
     setSlotsError("");
@@ -397,7 +397,7 @@ export default function App() {
         return;
       }
       const incoming = data.slots || [];
-      setDeliverySlots(incoming);
+      setDeliverySlotsByKey((prev) => ({ ...prev, [cacheKey]: incoming }));
       setSelectedSlotsByStore((prev) => {
         const current = prev[storeId];
         if (!current || incoming.some((slot) => slot.label === current)) {
@@ -411,7 +411,6 @@ export default function App() {
       if (requestId !== slotsRequestIdRef.current) {
         return;
       }
-      setDeliverySlots([]);
       setSlotsError(err.message || "Unable to load delivery slots.");
     } finally {
       if (requestId === slotsRequestIdRef.current) {
@@ -455,10 +454,8 @@ export default function App() {
 
   useEffect(() => {
     if (selectedStore?.id) {
-      setDeliverySlots([]);
       loadDeliverySlots(selectedStore.id, selectedZip);
     } else {
-      setDeliverySlots([]);
       setSlotsError("");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -531,6 +528,9 @@ export default function App() {
   const activeStoreId = selectedStore?.id || "";
   const activeCart = carts[activeStoreId] || {};
   const selectedSlot = selectedSlotsByStore[activeStoreId] || "";
+  const activeSlotsKey = activeStoreId ? `${activeStoreId}:${selectedZip}` : "";
+  const deliverySlots = deliverySlotsByKey[activeSlotsKey] || [];
+  const activeSlotsLoading = slotsLoading && deliverySlots.length === 0;
 
   const cartItems = useMemo(
     () => buildCartItems(activeCart, cartCatalog, productCatalog),
@@ -1302,7 +1302,7 @@ export default function App() {
           subtotal={cartTotal}
           otherCarts={otherOpenCarts}
           deliverySlots={deliverySlots}
-          slotsLoading={slotsLoading}
+          slotsLoading={activeSlotsLoading}
           slotsError={slotsError}
           selectedSlot={selectedSlot}
           checkoutLoading={checkoutLoading}
