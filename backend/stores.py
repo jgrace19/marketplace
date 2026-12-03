@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+import re
 from typing import Dict, List, Optional
 
 
@@ -458,6 +459,99 @@ def get_stores_for_zip(zip_code: Optional[str] = None) -> tuple[str, List[dict]]
 
 def get_store(store_id: str) -> Optional[Store]:
     return STORES.get(store_id)
+
+
+def get_store_for_zip(store_id: str, zip_code: Optional[str] = None) -> tuple[str, Optional[dict]]:
+    resolved = normalize_zip(zip_code)
+    store = STORES.get(store_id)
+    if not store:
+        return resolved, None
+    payload = asdict(deepcopy(store))
+    patch = ZIP_STORE_OVERRIDES.get(resolved, {}).get(store_id)
+    if patch:
+        payload.update(patch)
+    return resolved, payload
+
+
+def _parse_eta_minutes(eta_label: str) -> int:
+    match = re.search(r"(\d{1,2}):(\d{2})\s*(am|pm)", eta_label or "", re.IGNORECASE)
+    if not match:
+        return 19 * 60
+    hour = int(match.group(1))
+    minute = int(match.group(2))
+    meridiem = match.group(3).lower()
+    if meridiem == "pm" and hour != 12:
+        hour += 12
+    elif meridiem == "am" and hour == 12:
+        hour = 0
+    return hour * 60 + minute
+
+
+def _format_hour_12(hour_24: int) -> tuple[int, str]:
+    suffix = "am" if hour_24 < 12 else "pm"
+    hour_12 = 12 if hour_24 % 12 == 0 else hour_24 % 12
+    return hour_12, suffix
+
+
+def _make_slot(day: str, start_hour: int, end_hour: int) -> dict:
+    start_12, start_suffix = _format_hour_12(start_hour)
+    end_12, end_suffix = _format_hour_12(end_hour)
+    if start_suffix == end_suffix:
+        window = f"{start_12}\u2013{end_12}{end_suffix}"
+    else:
+        window = f"{start_12}{start_suffix}\u2013{end_12}{end_suffix}"
+    return {
+        "id": f"{day.lower()}-{start_hour:02d}-{end_hour:02d}",
+        "label": f"{day} {window}",
+    }
+
+
+def get_delivery_slots_for_store(
+    store_id: str, zip_code: Optional[str] = None
+) -> tuple[str, dict, List[dict]]:
+    resolved_zip, store_data = get_store_for_zip(store_id, zip_code)
+    if store_data is None:
+        return resolved_zip, {}, []
+
+    eta_minutes = _parse_eta_minutes(store_data.get("eta_label", ""))
+    distance_mi = float(store_data.get("distance_mi", 0.0))
+
+    slots: List[dict] = []
+    if distance_mi <= 1.0 and eta_minutes < 20 * 60:
+        first_start = max(12, eta_minutes // 60)
+        slots.append(_make_slot("Today", first_start, first_start + 1))
+        slots.append(_make_slot("Today", first_start + 1, first_start + 3))
+        slots.append(_make_slot("Tomorrow", 9, 11))
+        slots.append(_make_slot("Tomorrow", 12, 14))
+    elif distance_mi <= 2.5:
+        if eta_minutes <= 19 * 60:
+            slots.append(_make_slot("Today", 18, 20))
+            slots.append(_make_slot("Today", 20, 22))
+            slots.append(_make_slot("Tomorrow", 9, 11))
+            slots.append(_make_slot("Tomorrow", 13, 15))
+        elif eta_minutes <= 20 * 60:
+            slots.append(_make_slot("Today", 19, 21))
+            slots.append(_make_slot("Tomorrow", 9, 11))
+            slots.append(_make_slot("Tomorrow", 13, 15))
+            slots.append(_make_slot("Tomorrow", 16, 18))
+        else:
+            slots.append(_make_slot("Tomorrow", 9, 11))
+            slots.append(_make_slot("Tomorrow", 13, 15))
+            slots.append(_make_slot("Tomorrow", 16, 18))
+            slots.append(_make_slot("Tomorrow", 18, 20))
+    else:
+        if eta_minutes < 21 * 60:
+            slots.append(_make_slot("Today", 20, 22))
+            slots.append(_make_slot("Tomorrow", 9, 11))
+            slots.append(_make_slot("Tomorrow", 12, 14))
+            slots.append(_make_slot("Tomorrow", 15, 17))
+        else:
+            slots.append(_make_slot("Tomorrow", 9, 11))
+            slots.append(_make_slot("Tomorrow", 12, 14))
+            slots.append(_make_slot("Tomorrow", 15, 17))
+            slots.append(_make_slot("Tomorrow", 18, 20))
+
+    return resolved_zip, store_data, slots
 
 
 def get_products_for_store(store_id: str, limit: int = 60) -> List[dict]:
