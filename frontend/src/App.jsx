@@ -1,6 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import CartDrawer from "./CartDrawer";
 import CartsHub from "./CartsHub";
+import OrdersPage from "./OrdersPage";
+import {
+  ORDERS_STORAGE_KEY,
+  PENDING_CHECKOUT_STORAGE_KEY,
+  advanceDueOrders,
+  advanceOrderStage,
+  createOrderRecord,
+  isOrderInProgress,
+  normalizeOrdersMap,
+  sortOrdersNewestFirst
+} from "./orders";
 
 const API_BASE = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
 const PROFILE_STORAGE_KEY = "freshcart-profile";
@@ -160,12 +171,18 @@ export default function App() {
     readJsonStorage(CART_CATALOG_STORAGE_KEY, {})
   );
   const [cartPanel, setCartPanel] = useState(null);
+  const [orders, setOrders] = useState(() => {
+    const initial = normalizeOrdersMap(readJsonStorage(ORDERS_STORAGE_KEY, {}));
+    return advanceDueOrders(initial, Date.now()).orders;
+  });
+  const [selectedOrderId, setSelectedOrderId] = useState(null);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [dealsLoading, setDealsLoading] = useState(false);
   const [dealsNotice, setDealsNotice] = useState("");
   const [checkoutState, setCheckoutState] = useState({
     type: "idle",
-    message: ""
+    message: "",
+    orderSessionId: ""
   });
   const [profile, setProfile] = useState(createEmptyProfile());
   const [profileSaved, setProfileSaved] = useState(false);
@@ -189,6 +206,29 @@ export default function App() {
   useEffect(() => {
     window.localStorage.setItem(CART_CATALOG_STORAGE_KEY, JSON.stringify(cartCatalog));
   }, [cartCatalog]);
+
+  useEffect(() => {
+    window.localStorage.setItem(ORDERS_STORAGE_KEY, JSON.stringify(orders));
+  }, [orders]);
+
+  const sortedOrders = useMemo(() => sortOrdersNewestFirst(orders), [orders]);
+  const activeOrderCount = useMemo(
+    () => sortedOrders.filter(isOrderInProgress).length,
+    [sortedOrders]
+  );
+
+  useEffect(() => {
+    if (activeOrderCount === 0) {
+      return undefined;
+    }
+    const intervalId = window.setInterval(() => {
+      setOrders((prev) => {
+        const { orders: next, changed } = advanceDueOrders(prev, Date.now());
+        return changed ? next : prev;
+      });
+    }, 1000);
+    return () => window.clearInterval(intervalId);
+  }, [activeOrderCount]);
 
   useEffect(() => {
     function parseStoredObject(raw) {
@@ -245,6 +285,11 @@ export default function App() {
         // Merge so a slimmer remote catalog can't wipe line metadata before carts sync.
         const remote = parseStoredObject(event.newValue);
         setCartCatalog((prev) => ({ ...prev, ...remote }));
+        return;
+      }
+      if (event.key === ORDERS_STORAGE_KEY) {
+        const remote = normalizeOrdersMap(parseStoredObject(event.newValue));
+        setOrders(advanceDueOrders(remote, Date.now()).orders);
       }
     }
     window.addEventListener("storage", onStorage);
@@ -349,7 +394,7 @@ export default function App() {
         const match = result.items.find((store) => store.id === storedStoreId);
         if (match) {
           setSelectedStore(match);
-          setActivePage("shop");
+          setActivePage((current) => (current === "stores" ? "shop" : current));
         }
       }
     }
@@ -635,16 +680,30 @@ export default function App() {
     return data;
   }
 
+  function handleAdvanceOrderStage(sessionId) {
+    setOrders((prev) => advanceOrderStage(prev, sessionId, Date.now()));
+  }
+
   async function startCheckout() {
     if (cartItems.length === 0 || !activeStoreId) {
       return;
     }
 
+    const checkoutSnapshotItems = cartItems.map((item) => ({
+      id: item.id,
+      name: item.name,
+      price: item.price,
+      quantity: item.quantity,
+      image_url: item.image_url || ""
+    }));
+    const checkoutStoreName = selectedStore?.name || activeStoreId;
+
     setCheckoutLoading(true);
     setError("");
     setCheckoutState({
       type: "info",
-      message: "Redirecting to Stripe Checkout..."
+      message: "Redirecting to Stripe Checkout...",
+      orderSessionId: ""
     });
     try {
       window.sessionStorage.setItem(CHECKOUT_STORE_KEY, activeStoreId);
@@ -652,15 +711,9 @@ export default function App() {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          items: cartItems.map((item) => ({
-            id: item.id,
-            name: item.name,
-            price: item.price,
-            quantity: item.quantity,
-            image_url: item.image_url
-          })),
+          items: checkoutSnapshotItems,
           store_id: activeStoreId,
-          store_name: selectedStore?.name || activeStoreId
+          store_name: checkoutStoreName
         })
       });
       const data = await response.json();
@@ -670,13 +723,25 @@ export default function App() {
       if (!data.checkout_url) {
         throw new Error("Missing Stripe checkout URL.");
       }
+      if (data.session_id) {
+        const pendingMap = readJsonStorage(PENDING_CHECKOUT_STORAGE_KEY, {});
+        pendingMap[data.session_id] = {
+          sessionId: data.session_id,
+          storeId: activeStoreId,
+          storeName: checkoutStoreName,
+          items: checkoutSnapshotItems,
+          total: cartTotal
+        };
+        window.localStorage.setItem(PENDING_CHECKOUT_STORAGE_KEY, JSON.stringify(pendingMap));
+      }
       window.location.assign(data.checkout_url);
     } catch (err) {
       window.sessionStorage.removeItem(CHECKOUT_STORE_KEY);
       setError(err.message || "Unable to start checkout.");
       setCheckoutState({
         type: "error",
-        message: "Checkout could not be started. Please try again."
+        message: "Checkout could not be started. Please try again.",
+        orderSessionId: ""
       });
     } finally {
       setCheckoutLoading(false);
@@ -684,6 +749,8 @@ export default function App() {
   }
 
   useEffect(() => {
+    let cancelled = false;
+
     async function hydrateCheckoutResult() {
       const params = new URLSearchParams(window.location.search);
       const status = params.get("checkout");
@@ -696,7 +763,8 @@ export default function App() {
       if (status === "cancel") {
         setCheckoutState({
           type: "warning",
-          message: "Checkout canceled. Your cart is still saved."
+          message: "Checkout canceled. Your cart is still saved.",
+          orderSessionId: ""
         });
         window.sessionStorage.removeItem(CHECKOUT_STORE_KEY);
       }
@@ -704,17 +772,72 @@ export default function App() {
       if (status === "success" && sessionId) {
         setCheckoutState({
           type: "info",
-          message: "Confirming your payment with Stripe..."
+          message: "Confirming your payment with Stripe...",
+          orderSessionId: ""
         });
         try {
           const session = await verifyCheckout(sessionId);
+          if (cancelled) {
+            return;
+          }
           if (session.payment_status === "paid") {
+            const pendingMap = readJsonStorage(PENDING_CHECKOUT_STORAGE_KEY, {});
+            const pendingCheckout = pendingMap[sessionId] || null;
+            const checkedOutStoreId =
+              session.store_id ||
+              pendingCheckout?.storeId ||
+              window.sessionStorage.getItem(CHECKOUT_STORE_KEY) ||
+              "";
+            const storedCarts = readJsonStorage(CARTS_STORAGE_KEY, {});
+            const storedCatalog = readJsonStorage(CART_CATALOG_STORAGE_KEY, {});
+            const fallbackCartItems = checkedOutStoreId
+              ? buildCartItems(storedCarts[checkedOutStoreId], storedCatalog, {})
+              : [];
+            const orderItems =
+              pendingCheckout?.items?.length > 0 ? pendingCheckout.items : fallbackCartItems;
+            const resolvedStoreName =
+              session.store_name ||
+              pendingCheckout?.storeName ||
+              checkedOutStoreId ||
+              "FreshCart";
+            const resolvedTotal =
+              typeof session.amount_total === "number"
+                ? session.amount_total / 100
+                : pendingCheckout?.total;
+
+            const orderRecord = createOrderRecord({
+              sessionId,
+              storeId: checkedOutStoreId,
+              storeName: resolvedStoreName,
+              items: orderItems,
+              total: resolvedTotal,
+              now: Date.now()
+            });
+
+            setOrders((prev) => {
+              if (prev[sessionId]) {
+                return prev;
+              }
+              return { ...prev, [sessionId]: orderRecord };
+            });
+
+            if (pendingMap[sessionId]) {
+              delete pendingMap[sessionId];
+              if (Object.keys(pendingMap).length === 0) {
+                window.localStorage.removeItem(PENDING_CHECKOUT_STORAGE_KEY);
+              } else {
+                window.localStorage.setItem(
+                  PENDING_CHECKOUT_STORAGE_KEY,
+                  JSON.stringify(pendingMap)
+                );
+              }
+            }
+
             setCheckoutState({
               type: "success",
-              message: "Payment confirmed. Your grocery order is placed."
+              message: "Payment confirmed. Your grocery order is placed.",
+              orderSessionId: sessionId
             });
-            const checkedOutStoreId =
-              session.store_id || window.sessionStorage.getItem(CHECKOUT_STORE_KEY) || "";
             if (checkedOutStoreId) {
               clearStoreCart(checkedOutStoreId);
             }
@@ -722,13 +845,18 @@ export default function App() {
           } else {
             setCheckoutState({
               type: "warning",
-              message: `Checkout returned, but payment status is ${session.payment_status}.`
+              message: `Checkout returned, but payment status is ${session.payment_status}.`,
+              orderSessionId: ""
             });
           }
         } catch (err) {
+          if (cancelled) {
+            return;
+          }
           setCheckoutState({
             type: "error",
-            message: err.message || "Could not verify payment status."
+            message: err.message || "Could not verify payment status.",
+            orderSessionId: ""
           });
         }
       }
@@ -736,14 +864,20 @@ export default function App() {
       if (status === "success" && !sessionId) {
         setCheckoutState({
           type: "warning",
-          message: "Checkout returned without a session id, so payment could not be verified."
+          message: "Checkout returned without a session id, so payment could not be verified.",
+          orderSessionId: ""
         });
       }
 
-      window.history.replaceState({}, "", window.location.pathname);
+      if (!cancelled) {
+        window.history.replaceState({}, "", window.location.pathname);
+      }
     }
 
     hydrateCheckoutResult();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -838,7 +972,23 @@ export default function App() {
         </button>
         <div className="rightNav">
           <button
-            className="navLink"
+            type="button"
+            className={`navLink ${activePage === "orders" ? "navLinkActive" : ""}`}
+            onClick={() => {
+              setError("");
+              setSelectedOrderId(null);
+              setActivePage("orders");
+              closeCartPanel();
+            }}
+          >
+            Orders
+            {activeOrderCount > 0 ? (
+              <span className="navCountBadge">{activeOrderCount}</span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            className={`navLink ${activePage === "profile" ? "navLinkActive" : ""}`}
             onClick={() => {
               setError("");
               setActivePage("profile");
@@ -854,7 +1004,23 @@ export default function App() {
       </header>
 
       {checkoutState.message ? (
-        <p className={`status checkoutNotice ${checkoutState.type}`}>{checkoutState.message}</p>
+        <div className={`status checkoutNotice ${checkoutState.type}`}>
+          <span>{checkoutState.message}</span>
+          {checkoutState.type === "success" && checkoutState.orderSessionId ? (
+            <button
+              type="button"
+              className="checkoutNoticeAction"
+              onClick={() => {
+                setError("");
+                setSelectedOrderId(null);
+                setActivePage("orders");
+                closeCartPanel();
+              }}
+            >
+              View orders
+            </button>
+          ) : null}
+        </div>
       ) : null}
 
       {activePage === "stores" ? (
@@ -1057,6 +1223,24 @@ export default function App() {
             Browse stores
           </button>
         </section>
+      ) : null}
+
+      {activePage === "orders" ? (
+        <OrdersPage
+          orders={sortedOrders}
+          selectedOrderId={selectedOrderId}
+          onSelectOrder={setSelectedOrderId}
+          onAdvanceStage={handleAdvanceOrderStage}
+          onBrowseStores={() => {
+            setSelectedOrderId(null);
+            setActivePage("stores");
+          }}
+          onBack={() => {
+            setSelectedOrderId(null);
+            setActivePage(selectedStore ? "shop" : "stores");
+          }}
+          backLabel={selectedStore ? "Back to shop" : "Back to stores"}
+        />
       ) : null}
 
       {activePage === "profile" ? (
